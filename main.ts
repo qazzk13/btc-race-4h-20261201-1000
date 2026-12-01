@@ -21,6 +21,12 @@
 // ~14 bps against a ~20 bps grid step. No wall clock, no randomness, no
 // environment reads: every decision is a pure function of the bars seen,
 // so two runs produce byte-identical action logs.
+//
+// The bot also never orders on a window's last batch: such an order is
+// rejected (after_end) because there is no next bar for it to fill at, and
+// the protocol sends no end-of-window signal, so the last batch is derived
+// from its seq and the two window lengths RULES.txt fixes (240 race bars,
+// 1,440 dev bars).
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -47,6 +53,12 @@ const DOWN_CAP_BPS = 5000; // downtrend: position at most 50% of equity
 const POP_BPS = 25; // sharp 1-bar pop: sell a clip
 const DIP_BPS = 25; // sharp 1-bar drop: buy a clip
 
+// Window lengths in 1-minute bars, fixed by RULES.txt (race 240, dev 1,440).
+// Batches are numbered from seq 0, one per minute, so a window's last batch
+// is seq warmupBars + length - 1.
+const RACE_BARS = 240;
+const DEV_BARS = 1440;
+
 // EMA state, updated incrementally from the first close (seeded at it).
 let emaMid: number | null = null;
 let emaTrend: number | null = null;
@@ -59,7 +71,7 @@ function emaUpdate(prev: number | null, price: number, n: number): number {
   return price * k + prev * (1 - k);
 }
 
-function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const close = state.close(SYMBOL);
   if (close === null) return [];
   const price = Number(close);
@@ -68,6 +80,21 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
   closes += 1;
 
   if (closes < GATE_BARS || emaMid === null || emaTrend === null) {
+    prevClose = close;
+    return [];
+  }
+
+  // Last-batch guard: an order decided on the last batch can never fill —
+  // the replay rejects it (after_end) because there is no next bar's open.
+  // The protocol carries no end-of-window signal (`done` only arrives
+  // after the last batch), so the bot derives the last batch from its seq:
+  // warmupBars + 239 is the race window's last batch, warmupBars + 1,439
+  // the dev window's. Skipping seq 239 also costs the dev run at most one
+  // mid-window trade, far less than a wasted rejection.
+  if (
+    batch.seq === state.warmupBars + RACE_BARS - 1 ||
+    batch.seq === state.warmupBars + DEV_BARS - 1
+  ) {
     prevClose = close;
     return [];
   }
